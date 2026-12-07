@@ -1,0 +1,12 @@
+[package]
+name = "ic-pc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ic-protocol = { path = "../ic-protocol" }
+eframe = "0.31"
+
+[target.'cfg(windows)'.dependencies]
+vigem-client = { version = "0.1", features = ["unstable_xtarget_notification"] }

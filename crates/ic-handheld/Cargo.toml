@@ -1,0 +1,11 @@
+[package]
+name = "ic-handheld"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ic-protocol = { path = "../ic-protocol" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.12"
