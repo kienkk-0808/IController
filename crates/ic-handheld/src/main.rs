@@ -1,6 +1,7 @@
 mod backlight;
 mod input;
 mod rumble;
+mod ui;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::thread;
@@ -14,6 +15,7 @@ use ic_protocol::{
 use input::platform::EvdevReader;
 use input::{FaceLayout, HotkeyAction, HotkeyDetector, RawGamepad};
 use rumble::RumbleEngine;
+use ui::{ConnectionUiState, FramebufferUi, UiSnapshot};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(50);
 const AUTO_DIM_DELAY: Duration = Duration::from_secs(15);
@@ -30,6 +32,7 @@ fn main() {
 
     let rumble = RumbleEngine::new(moto_path.as_deref());
     let mut backlight = Backlight::new();
+    let mut ui = FramebufferUi::new();
 
     let mut reader = match EvdevReader::open_auto() {
         Ok(r) => r,
@@ -42,16 +45,51 @@ fn main() {
     let mut raw = RawGamepad::default();
     reader.init_ranges(&mut raw);
 
+    let mut layout = FaceLayout::Xbox;
+    let mut hotkeys = HotkeyDetector::default();
     let client_id = generate_client_id();
-    let pc_addr = if let Some(ip) = manual_host {
-        format!("{ip}:{DEFAULT_DATA_PORT}")
+
+    let (pc_addr, host_name) = if let Some(ip) = manual_host {
+        let addr = format!("{ip}:{DEFAULT_DATA_PORT}")
             .parse::<SocketAddr>()
-            .expect("invalid --host IP")
+            .expect("invalid --host IP");
+        (addr, ip)
     } else {
-        discover_pc(client_id)
+        match discover_pc(
+            client_id,
+            &mut reader,
+            &mut raw,
+            &mut hotkeys,
+            &mut ui,
+            &mut backlight,
+            &rumble,
+            &mut layout,
+        ) {
+            Some(found) => found,
+            None => {
+                println!("Exit hotkey pressed during discovery.");
+                rumble.stop();
+                return;
+            }
+        }
     };
 
-    println!("Connecting to PC Host at {pc_addr}...");
+    let host_ip = pc_addr.ip().to_string();
+    let mut local_ip = get_local_ip(Some(pc_addr));
+    println!("Connecting to PC Host at {pc_addr} (local IP: {local_ip})...");
+    ui.render_if_changed(&UiSnapshot {
+        state: ConnectionUiState::Connecting {
+            host_name: host_name.clone(),
+            host_ip: host_ip.clone(),
+        },
+        local_ip: local_ip.clone(),
+        battery_pct: read_battery_pct(),
+        layout,
+        rumble_pct: rumble.strength_pct(),
+        screen_on: !backlight.is_dimmed(),
+        auto_dim_secs_left: None,
+    });
+
     let socket = UdpSocket::bind("0.0.0.0:0").expect("failed to bind UDP client socket");
     socket
         .set_nonblocking(true)
@@ -67,13 +105,14 @@ fn main() {
     conn_pkt.encode(&mut tx_buf);
     let _ = socket.send_to(&tx_buf, pc_addr);
 
-    let mut layout = FaceLayout::Xbox;
-    let mut hotkeys = HotkeyDetector::default();
     let mut rumble_seq = SeqTracker::default();
     let mut last_state = InputState::default();
     let mut last_send = Instant::now();
     let connected_at = Instant::now();
     let mut auto_dimmed = false;
+    let mut player_num: Option<u8> = None;
+    let mut battery_pct = read_battery_pct();
+    let mut last_bat_check = Instant::now();
 
     println!("Active! Hold Menu+Start (1.5s) to exit, Menu+Select to toggle screen, Menu+Y to swap layout.");
 
@@ -111,6 +150,33 @@ fn main() {
             auto_dimmed = true;
         }
 
+        if last_bat_check.elapsed() >= Duration::from_secs(5) {
+            battery_pct = read_battery_pct();
+            local_ip = get_local_ip(Some(pc_addr));
+            last_bat_check = Instant::now();
+        }
+
+        let auto_dim_secs_left = if !auto_dimmed && !backlight.is_dimmed() {
+            let rem = AUTO_DIM_DELAY.saturating_sub(connected_at.elapsed());
+            Some(rem.as_secs().max(1))
+        } else {
+            None
+        };
+
+        ui.render_if_changed(&UiSnapshot {
+            state: ConnectionUiState::Connected {
+                host_name: host_name.clone(),
+                host_ip: host_ip.clone(),
+                player_num,
+            },
+            local_ip: local_ip.clone(),
+            battery_pct,
+            layout,
+            rumble_pct: rumble.strength_pct(),
+            screen_on: !backlight.is_dimmed(),
+            auto_dim_secs_left,
+        });
+
         let state = raw.to_input_state(client_id, layout, deadzone);
         if changed && state != last_state || last_send.elapsed() >= HEARTBEAT_INTERVAL {
             let pkt = Packet::new(seq, Payload::InputState(state));
@@ -126,6 +192,7 @@ fn main() {
             if let Ok(pkt) = Packet::decode(&rx_buf[..len]) {
                 match pkt.payload {
                     Payload::ConnectAck { player_index } => {
+                        player_num = Some(player_index + 1);
                         println!("Assigned Player {} on PC!", player_index + 1);
                         rumble.pulse(140, 100);
                     }
@@ -148,11 +215,21 @@ fn main() {
     let _ = socket.send_to(&tx_buf, pc_addr);
 }
 
-fn discover_pc(client_id: u32) -> SocketAddr {
+#[allow(clippy::too_many_arguments)]
+fn discover_pc(
+    client_id: u32,
+    reader: &mut EvdevReader,
+    raw: &mut RawGamepad,
+    hotkeys: &mut HotkeyDetector,
+    ui: &mut FramebufferUi,
+    backlight: &mut Backlight,
+    rumble: &RumbleEngine,
+    layout: &mut FaceLayout,
+) -> Option<(SocketAddr, String)> {
     let sock = UdpSocket::bind("0.0.0.0:0").expect("failed to bind discovery socket");
     sock.set_broadcast(true).expect("failed to enable broadcast");
-    sock.set_read_timeout(Some(Duration::from_millis(500)))
-        .expect("failed to set timeout");
+    sock.set_nonblocking(true)
+        .expect("failed to set discovery nonblocking");
 
     let broadcast_addr: SocketAddr = format!("255.255.255.255:{DEFAULT_DISCOVERY_PORT}")
         .parse()
@@ -160,21 +237,55 @@ fn discover_pc(client_id: u32) -> SocketAddr {
     let mut tx_buf = Vec::with_capacity(64);
     let mut rx_buf = [0u8; 256];
     let mut seq = 1u32;
+    let mut last_bcast = Instant::now() - Duration::from_secs(1);
 
     println!("Searching for IController PC Host on LAN (port {DEFAULT_DISCOVERY_PORT})...");
 
     loop {
-        let req = Packet::new(
-            seq,
-            Payload::DiscoverReq(DiscoverReq {
-                client_id,
-                battery_pct: read_battery_pct(),
-                device_name: "RG35XX-H".to_string(),
-            }),
-        );
-        seq = seq.wrapping_add(1);
-        req.encode(&mut tx_buf);
-        let _ = sock.send_to(&tx_buf, broadcast_addr);
+        let _ = reader.poll(raw);
+        if let Some(action) = hotkeys.update(raw) {
+            match action {
+                HotkeyAction::Exit => return None,
+                HotkeyAction::ToggleBacklight => backlight.toggle(),
+                HotkeyAction::ToggleLayout => {
+                    *layout = layout.toggle();
+                    rumble.pulse(120, 60);
+                }
+                HotkeyAction::RumbleUp => {
+                    rumble.adjust_strength(25);
+                }
+                HotkeyAction::RumbleDown => {
+                    rumble.adjust_strength(-25);
+                }
+            }
+        }
+
+        let battery_pct = read_battery_pct();
+        let local_ip = get_local_ip(None);
+        ui.render_if_changed(&UiSnapshot {
+            state: ConnectionUiState::Searching,
+            local_ip,
+            battery_pct,
+            layout: *layout,
+            rumble_pct: rumble.strength_pct(),
+            screen_on: !backlight.is_dimmed(),
+            auto_dim_secs_left: None,
+        });
+
+        if last_bcast.elapsed() >= Duration::from_millis(500) {
+            let req = Packet::new(
+                seq,
+                Payload::DiscoverReq(DiscoverReq {
+                    client_id,
+                    battery_pct,
+                    device_name: "RG35XX-H".to_string(),
+                }),
+            );
+            seq = seq.wrapping_add(1);
+            req.encode(&mut tx_buf);
+            let _ = sock.send_to(&tx_buf, broadcast_addr);
+            last_bcast = Instant::now();
+        }
 
         if let Ok((len, src)) = sock.recv_from(&mut rx_buf) {
             if let Ok(Packet {
@@ -183,10 +294,34 @@ fn discover_pc(client_id: u32) -> SocketAddr {
             }) = Packet::decode(&rx_buf[..len])
             {
                 println!("Found PC '{}' at {}", ack.host_name, src.ip());
-                return SocketAddr::new(src.ip(), ack.data_port);
+                return Some((SocketAddr::new(src.ip(), ack.data_port), ack.host_name));
+            }
+        }
+
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn get_local_ip(peer: Option<SocketAddr>) -> String {
+    let targets = [
+        peer,
+        "1.1.1.1:80".parse().ok(),
+        "192.168.0.1:80".parse().ok(),
+        "10.0.0.1:80".parse().ok(),
+    ];
+    for target in targets.into_iter().flatten() {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    let ip = addr.ip();
+                    if !ip.is_unspecified() && !ip.is_loopback() {
+                        return ip.to_string();
+                    }
+                }
             }
         }
     }
+    "--".to_string()
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {

@@ -36,6 +36,8 @@ cleanup() {
     fi
     if [ -n "$BACKLIGHT_PATH" ] && [ -n "$ORIG_BRIGHTNESS" ]; then
         echo "$ORIG_BRIGHTNESS" > "$BACKLIGHT_PATH" 2>/dev/null
+    elif [ -x /opt/muos/script/device/bright.sh ]; then
+        /opt/muos/script/device/bright.sh R >/dev/null 2>&1
     fi
 }
 

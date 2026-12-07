@@ -1,31 +1,41 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const MUOS_BRIGHT_SCRIPT: &str = "/opt/muos/script/device/bright.sh";
+
+enum BacklightBackend {
+    Sysfs {
+        path: PathBuf,
+        original: String,
+    },
+    MuosScript,
+    None,
+}
 
 pub struct Backlight {
-    brightness_path: Option<PathBuf>,
-    original_brightness: Option<String>,
+    backend: BacklightBackend,
     dimmed: bool,
 }
 
 impl Backlight {
     pub fn new() -> Self {
-        let brightness_path = find_backlight_path();
-        let original_brightness = brightness_path
-            .as_ref()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .map(|s| s.trim().to_string());
-
-        if let Some(ref p) = brightness_path {
-            println!(
-                "[Backlight] Found {} (current={:?})",
-                p.display(),
-                original_brightness
-            );
-        }
+        let backend = if let Some(path) = find_backlight_path() {
+            let original = fs::read_to_string(&path)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "128".to_string());
+            println!("[Backlight] Using sysfs {} (current={})", path.display(), original);
+            BacklightBackend::Sysfs { path, original }
+        } else if Path::new(MUOS_BRIGHT_SCRIPT).exists() {
+            println!("[Backlight] Using muOS script: {MUOS_BRIGHT_SCRIPT}");
+            BacklightBackend::MuosScript
+        } else {
+            println!("[Backlight] No backlight control found; running in no-op mode.");
+            BacklightBackend::None
+        };
 
         Self {
-            brightness_path,
-            original_brightness,
+            backend,
             dimmed: false,
         }
     }
@@ -43,17 +53,32 @@ impl Backlight {
     }
 
     pub fn dim(&mut self) {
-        if let Some(ref p) = self.brightness_path {
-            if fs::write(p, b"0").is_ok() {
-                self.dimmed = true;
+        match &self.backend {
+            BacklightBackend::Sysfs { path, .. } => {
+                if fs::write(path, b"0").is_ok() {
+                    self.dimmed = true;
+                }
             }
+            BacklightBackend::MuosScript => {
+                if Command::new(MUOS_BRIGHT_SCRIPT).arg("0").status().is_ok() {
+                    self.dimmed = true;
+                }
+            }
+            BacklightBackend::None => {}
         }
     }
 
     pub fn restore(&mut self) {
-        if let (Some(ref p), Some(ref orig)) = (&self.brightness_path, &self.original_brightness) {
-            let _ = fs::write(p, orig.as_bytes());
-            self.dimmed = false;
+        match &self.backend {
+            BacklightBackend::Sysfs { path, original } => {
+                let _ = fs::write(path, original.as_bytes());
+                self.dimmed = false;
+            }
+            BacklightBackend::MuosScript => {
+                let _ = Command::new(MUOS_BRIGHT_SCRIPT).arg("R").status();
+                self.dimmed = false;
+            }
+            BacklightBackend::None => {}
         }
     }
 }
