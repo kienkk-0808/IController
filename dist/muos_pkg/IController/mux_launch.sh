@@ -1,12 +1,21 @@
 #!/bin/sh
+# HELP: IController
+# ICON: icontroller
+# GRID: IController
 # muOS Application Launcher for IController
 
 if [ -f /opt/muos/script/var/func.sh ]; then
     . /opt/muos/script/var/func.sh
 fi
 
-APP_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+echo app >/tmp/act_go 2>/dev/null
+
+APP_DIR="${1:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
 cd "$APP_DIR" || exit 1
+
+if command -v SET_VAR >/dev/null 2>&1; then
+    SET_VAR "system" "foreground_process" "ic-handheld"
+fi
 
 MOTO_PATH="/sys/class/power_supply/axp2202-battery/moto"
 BACKLIGHT_PATH=""

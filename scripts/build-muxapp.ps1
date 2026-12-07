@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $Root "dist\muos_pkg"
-$AppDir = Join-Path $DistDir "MUOS\application\IController"
+$AppDir = Join-Path $DistDir "IController"
 $BinDir = Join-Path $AppDir "bin"
 $OutMuxApp = Join-Path $Root "dist\IController.muxapp"
 
@@ -25,6 +25,12 @@ New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
 Copy-Item (Join-Path $Root "packaging\muos\mux_launch.sh") $AppDir
 Copy-Item (Join-Path $Root "packaging\muos\mux_launch.ini") $AppDir
+# Ensure LF line endings for Linux/muOS regardless of Windows git/editor settings
+foreach ($f in @("mux_launch.sh", "mux_launch.ini")) {
+    $p = Join-Path $AppDir $f
+    $txt = [System.IO.File]::ReadAllText($p).Replace("`r`n", "`n")
+    [System.IO.File]::WriteAllText($p, $txt, (New-Object System.Text.UTF8Encoding($false)))
+}
 
 $HandheldBin = Join-Path $Root "target\aarch64-unknown-linux-musl\release\ic-handheld"
 if (Test-Path $HandheldBin) {
@@ -35,7 +41,18 @@ if (Test-Path $HandheldBin) {
 
 if (Test-Path $OutMuxApp) { Remove-Item -Force $OutMuxApp }
 $ZipTemp = "$OutMuxApp.zip"
-Compress-Archive -Path (Join-Path $DistDir "MUOS") -DestinationPath $ZipTemp -CompressionLevel NoCompression
+if (Test-Path $ZipTemp) { Remove-Item -Force $ZipTemp }
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::Open($ZipTemp, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    Get-ChildItem -Path $AppDir -Recurse -File | ForEach-Object {
+        $relPath = $_.FullName.Substring($DistDir.Length + 1).Replace('\', '/')
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $relPath, [System.IO.Compression.CompressionLevel]::NoCompression) | Out-Null
+    }
+} finally {
+    $zip.Dispose()
+}
 Move-Item $ZipTemp $OutMuxApp
 
 Write-Host "Packaged muOS app: $OutMuxApp" -ForegroundColor Green

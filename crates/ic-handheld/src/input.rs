@@ -248,6 +248,7 @@ pub mod platform {
 
     pub struct EvdevReader {
         device: Device,
+        is_muos_keys: bool,
     }
 
     impl EvdevReader {
@@ -256,13 +257,30 @@ pub mod platform {
                 let has_keys = dev.supported_keys().map_or(false, |k| {
                     k.contains(Key::BTN_SOUTH) || k.contains(Key::BTN_EAST)
                 });
-                let has_axes = dev.supported_absolute_axes().map_or(false, |a| {
-                    a.contains(AbsoluteAxisType::ABS_X) && a.contains(AbsoluteAxisType::ABS_Y)
-                });
-                if has_keys && has_axes {
-                    println!("[Input] Opened gamepad: {}", dev.name().unwrap_or("unknown"));
+                let (has_abs_xy, has_muos_axes, has_hat) =
+                    dev.supported_absolute_axes().map_or((false, false, false), |a| {
+                        (
+                            a.contains(AbsoluteAxisType::ABS_X)
+                                && a.contains(AbsoluteAxisType::ABS_Y),
+                            a.contains(AbsoluteAxisType::ABS_Y)
+                                && a.contains(AbsoluteAxisType::ABS_Z),
+                            a.contains(AbsoluteAxisType::ABS_HAT0X)
+                                && a.contains(AbsoluteAxisType::ABS_HAT0Y),
+                        )
+                    });
+                if has_keys && (has_abs_xy || has_muos_axes || has_hat) {
+                    let is_muos_keys =
+                        dev.name() == Some("muOS-Keys") || (!has_abs_xy && has_muos_axes);
+                    println!(
+                        "[Input] Opened gamepad: {} (muos_keys={})",
+                        dev.name().unwrap_or("unknown"),
+                        is_muos_keys
+                    );
                     set_nonblocking(&dev);
-                    return Ok(Self { device: dev });
+                    return Ok(Self {
+                        device: dev,
+                        is_muos_keys,
+                    });
                 }
             }
             Err("No suitable evdev gamepad found".to_string())
@@ -270,19 +288,34 @@ pub mod platform {
 
         pub fn init_ranges(&self, raw: &mut RawGamepad) {
             if let Ok(abs_state) = self.device.get_abs_state() {
-                if let Some(info) = abs_state.get(AbsoluteAxisType::ABS_X.0 as usize) {
+                let (lx_axis, ly_axis, rx_axis, ry_axis) = if self.is_muos_keys {
+                    (
+                        AbsoluteAxisType::ABS_Y,
+                        AbsoluteAxisType::ABS_Z,
+                        AbsoluteAxisType::ABS_RY,
+                        AbsoluteAxisType::ABS_RZ,
+                    )
+                } else {
+                    (
+                        AbsoluteAxisType::ABS_X,
+                        AbsoluteAxisType::ABS_Y,
+                        AbsoluteAxisType::ABS_RX,
+                        AbsoluteAxisType::ABS_RY,
+                    )
+                };
+                if let Some(info) = abs_state.get(lx_axis.0 as usize) {
                     raw.lx_min = info.minimum;
                     raw.lx_max = info.maximum;
                 }
-                if let Some(info) = abs_state.get(AbsoluteAxisType::ABS_Y.0 as usize) {
+                if let Some(info) = abs_state.get(ly_axis.0 as usize) {
                     raw.ly_min = info.minimum;
                     raw.ly_max = info.maximum;
                 }
-                if let Some(info) = abs_state.get(AbsoluteAxisType::ABS_RX.0 as usize) {
+                if let Some(info) = abs_state.get(rx_axis.0 as usize) {
                     raw.rx_min = info.minimum;
                     raw.rx_max = info.maximum;
                 }
-                if let Some(info) = abs_state.get(AbsoluteAxisType::ABS_RY.0 as usize) {
+                if let Some(info) = abs_state.get(ry_axis.0 as usize) {
                     raw.ry_min = info.minimum;
                     raw.ry_max = info.maximum;
                 }
@@ -298,46 +331,85 @@ pub mod platform {
                         match ev.kind() {
                             InputEventKind::Key(key) => {
                                 let pressed = ev.value() != 0;
-                                match key {
-                                    Key::BTN_DPAD_UP => raw.dpad_up = pressed,
-                                    Key::BTN_DPAD_DOWN => raw.dpad_down = pressed,
-                                    Key::BTN_DPAD_LEFT => raw.dpad_left = pressed,
-                                    Key::BTN_DPAD_RIGHT => raw.dpad_right = pressed,
-                                    Key::BTN_SOUTH => raw.south = pressed,
-                                    Key::BTN_EAST => raw.east = pressed,
-                                    Key::BTN_WEST => raw.west = pressed,
-                                    Key::BTN_NORTH => raw.north = pressed,
-                                    Key::BTN_TL => raw.l1 = pressed,
-                                    Key::BTN_TR => raw.r1 = pressed,
-                                    Key::BTN_TL2 => raw.l2 = pressed,
-                                    Key::BTN_TR2 => raw.r2 = pressed,
-                                    Key::BTN_THUMBL => raw.l3 = pressed,
-                                    Key::BTN_THUMBR => raw.r3 = pressed,
-                                    Key::BTN_SELECT => raw.select = pressed,
-                                    Key::BTN_START => raw.start = pressed,
-                                    Key::BTN_MODE => raw.menu = pressed,
-                                    _ => {}
+                                if self.is_muos_keys {
+                                    match key {
+                                        Key::BTN_SOUTH => raw.south = pressed,
+                                        Key::BTN_EAST => raw.east = pressed,
+                                        Key::BTN_NORTH => raw.west = pressed,
+                                        Key::BTN_C => raw.north = pressed,
+                                        Key::BTN_WEST => raw.l1 = pressed,
+                                        Key::BTN_Z => raw.r1 = pressed,
+                                        Key::BTN_TL => raw.select = pressed,
+                                        Key::BTN_TR => raw.start = pressed,
+                                        Key::BTN_TL2 => raw.menu = pressed,
+                                        Key::BTN_TR2 => raw.l3 = pressed,
+                                        Key::BTN_SELECT => raw.l2 = pressed,
+                                        Key::BTN_START => raw.r2 = pressed,
+                                        Key::BTN_MODE => raw.r3 = pressed,
+                                        _ => {}
+                                    }
+                                } else {
+                                    match key {
+                                        Key::BTN_DPAD_UP => raw.dpad_up = pressed,
+                                        Key::BTN_DPAD_DOWN => raw.dpad_down = pressed,
+                                        Key::BTN_DPAD_LEFT => raw.dpad_left = pressed,
+                                        Key::BTN_DPAD_RIGHT => raw.dpad_right = pressed,
+                                        Key::BTN_SOUTH => raw.south = pressed,
+                                        Key::BTN_EAST => raw.east = pressed,
+                                        Key::BTN_WEST => raw.west = pressed,
+                                        Key::BTN_NORTH => raw.north = pressed,
+                                        Key::BTN_TL => raw.l1 = pressed,
+                                        Key::BTN_TR => raw.r1 = pressed,
+                                        Key::BTN_TL2 => raw.l2 = pressed,
+                                        Key::BTN_TR2 => raw.r2 = pressed,
+                                        Key::BTN_THUMBL => raw.l3 = pressed,
+                                        Key::BTN_THUMBR => raw.r3 = pressed,
+                                        Key::BTN_SELECT => raw.select = pressed,
+                                        Key::BTN_START => raw.start = pressed,
+                                        Key::BTN_MODE => raw.menu = pressed,
+                                        _ => {}
+                                    }
                                 }
                             }
-                            InputEventKind::AbsAxis(axis) => match axis {
-                                AbsoluteAxisType::ABS_X => raw.lx = ev.value(),
-                                AbsoluteAxisType::ABS_Y => raw.ly = ev.value(),
-                                AbsoluteAxisType::ABS_RX | AbsoluteAxisType::ABS_Z => {
-                                    raw.rx = ev.value()
+                            InputEventKind::AbsAxis(axis) => {
+                                if self.is_muos_keys {
+                                    match axis {
+                                        AbsoluteAxisType::ABS_Y => raw.lx = ev.value(),
+                                        AbsoluteAxisType::ABS_Z => raw.ly = ev.value(),
+                                        AbsoluteAxisType::ABS_RY => raw.rx = ev.value(),
+                                        AbsoluteAxisType::ABS_RZ => raw.ry = ev.value(),
+                                        AbsoluteAxisType::ABS_HAT0X => {
+                                            raw.dpad_left = ev.value() < 0;
+                                            raw.dpad_right = ev.value() > 0;
+                                        }
+                                        AbsoluteAxisType::ABS_HAT0Y => {
+                                            raw.dpad_up = ev.value() < 0;
+                                            raw.dpad_down = ev.value() > 0;
+                                        }
+                                        _ => {}
+                                    }
+                                } else {
+                                    match axis {
+                                        AbsoluteAxisType::ABS_X => raw.lx = ev.value(),
+                                        AbsoluteAxisType::ABS_Y => raw.ly = ev.value(),
+                                        AbsoluteAxisType::ABS_RX | AbsoluteAxisType::ABS_Z => {
+                                            raw.rx = ev.value()
+                                        }
+                                        AbsoluteAxisType::ABS_RY | AbsoluteAxisType::ABS_RZ => {
+                                            raw.ry = ev.value()
+                                        }
+                                        AbsoluteAxisType::ABS_HAT0X => {
+                                            raw.dpad_left = ev.value() < 0;
+                                            raw.dpad_right = ev.value() > 0;
+                                        }
+                                        AbsoluteAxisType::ABS_HAT0Y => {
+                                            raw.dpad_up = ev.value() < 0;
+                                            raw.dpad_down = ev.value() > 0;
+                                        }
+                                        _ => {}
+                                    }
                                 }
-                                AbsoluteAxisType::ABS_RY | AbsoluteAxisType::ABS_RZ => {
-                                    raw.ry = ev.value()
-                                }
-                                AbsoluteAxisType::ABS_HAT0X => {
-                                    raw.dpad_left = ev.value() < 0;
-                                    raw.dpad_right = ev.value() > 0;
-                                }
-                                AbsoluteAxisType::ABS_HAT0Y => {
-                                    raw.dpad_up = ev.value() < 0;
-                                    raw.dpad_down = ev.value() > 0;
-                                }
-                                _ => {}
-                            },
+                            }
                             _ => {}
                         }
                     }
